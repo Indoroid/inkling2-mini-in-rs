@@ -84,3 +84,7 @@ The server listens on `127.0.0.1:8080` and serves `/v1/chat/completions`, `/v1/c
 The n-gram drafters port ideas from llama.cpp's `common/ngram-*` and `speculative` code (MIT).
 The LES envelope follows OpenBMB llama.cpp-omni's Lookahead Expert Scheduling metadata. Sparse KV
 selection follows Quest. Golden fixtures come from llama.cpp mainline `db11654`.
+
+## License
+
+Apache License 2.0. See [LICENSE](LICENSE).
