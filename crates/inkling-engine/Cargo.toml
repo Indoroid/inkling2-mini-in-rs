@@ -1,0 +1,13 @@
+[package]
+name = "inkling-engine"
+version = "0.1.0"
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+inkling-kv.workspace = true
+inkling-gguf.workspace = true
+inkling-kernels.workspace = true
+libc = "0.2"
+rayon.workspace = true
+inkling-les.workspace = true

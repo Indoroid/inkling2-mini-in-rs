@@ -1,0 +1,4 @@
+.tmp-toolchain/
+target/
+*.gguf
+.claude/

@@ -1,0 +1,13 @@
+[package]
+name = "inkling-vision"
+version = "0.1.0"
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+half.workspace = true
+image = { version = "=0.25.10", default-features = false, features = ["jpeg", "png", "webp"] }
+inkling-gguf.workspace = true
+libm = "0.2"
+rayon.workspace = true
+stb_image = "0.3"

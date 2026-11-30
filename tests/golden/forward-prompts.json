@@ -1,0 +1,6 @@
+[
+  {"name": "sequence", "raw": true, "prompt": "The numbers from 1 to 100 are: 1, 2, 3,"},
+  {"name": "code", "raw": true, "prompt": "def fibonacci(n):\n    \"\"\"Compute the nth Fibonacci number.\"\"\"\n"},
+  {"name": "prose", "raw": true, "prompt": "Once upon a time, in a little village by the sea,"},
+  {"name": "chat", "raw": false, "prompt": "List the first 50 positive integers, separated by commas."}
+]
