@@ -17,9 +17,13 @@ It reads the Unsloth GGUF (`Inkling-2-Mini-UD-Q4_K_XL.gguf`) and its vision proj
 - **Quantized KV cache** in every llama.cpp type plus FP8 and INT4, with NASM page kernels.
 - **Long context.** Exact SSD-streamed KV (T1), Quest-style sparse KV (T2), and an SSD prefix store
   that restores earlier conversations without recomputing them.
-- **Lossless speculative decoding** with seven n-gram drafters (`--spec`). Output is unchanged.
+- **Lossless speculative decoding** with seven n-gram drafters (`--spec`). Output is unchanged. It
+  also works with sparse KV: the output then matches `--kv-sparse` without `--spec`.
 - **Chat CLI, tool calls, reasoning effort, images**, and an **OpenAI- and Anthropic-compatible
-  HTTP server** with streaming. Works with coding agents such as `pi`.
+  HTTP server** with streaming. Works with coding agents such as `pi`. `chat` labels the model's
+  reasoning (`thinking:`) apart from its reply (`answer:`).
+- **Parallel server slots** (`serve -np N`): N conversations share one loaded model and expert cache,
+  each with its own SSD-backed KV, and stream at the same time.
 
 ## Performance (Ryzen 7 7840HS, 8 threads)
 
@@ -49,6 +53,10 @@ M=Inkling-2-Mini-UD-Q4_K_XL.les.gguf
 ./target/release/inkling run  -m $M --prompt "Write a haiku about SSDs."
 ./target/release/inkling chat -m $M --mmproj mmproj-BF16.gguf --effort medium --spec ngram
 ./target/release/inkling serve -m $M --mmproj mmproj-BF16.gguf --ctx 32768 --state-dir ~/.cache/inkling --spec ngram
+
+# Two parallel slots for agents, KV on the SSD (needs --kv-stream-dir, no --mmproj)
+./target/release/inkling serve -m $M --ctx 256000 --state-dir ~/.cache/inkling \
+  --kv-stream-dir ~/.cache/inkling/kv --spec ngram --prefetch -np 2
 ```
 
 The server listens on `127.0.0.1:8080` and serves `/v1/chat/completions`, `/v1/completions`,
@@ -62,6 +70,7 @@ The server listens on `127.0.0.1:8080` and serves `/v1/chat/completions`, `/v1/c
   kernels, LES expert streaming, the KV cache and its tiers, the prefix store, speculative decoding
   and vision.
 - [docs/TESTING.md](docs/TESTING.md): unit tests, llama.cpp parity, and the benchmark scripts.
+- [Limitations](docs/USAGE.md#limitations): what each mode does not do, and the trade-offs between modes.
 
 ## Repository layout
 

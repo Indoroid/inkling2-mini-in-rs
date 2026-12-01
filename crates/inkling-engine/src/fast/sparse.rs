@@ -5,6 +5,10 @@ use inkling_kv::{
 
 const RECENT_ROWS: usize = 2048;
 
+pub(super) fn recent_group(end: usize) -> usize {
+    end.saturating_sub(RECENT_ROWS.max(WINDOW)) / PAGE_ROWS
+}
+
 #[derive(Clone, Debug)]
 pub struct SparseConfig {
     /// Optional old-group read bytes per global visit.
@@ -55,6 +59,11 @@ impl Sparse {
         self.builder = BoundsBuilder::default();
     }
 
+    #[cfg(test)]
+    pub(super) fn groups(&self) -> &[Box<Bounds>] {
+        &self.groups
+    }
+
     pub fn select(
         &mut self,
         end: usize,
@@ -62,7 +71,7 @@ impl Sparse {
         bytes_per_group: usize,
     ) -> Vec<usize> {
         let groups = end.div_ceil(PAGE_ROWS);
-        let recent = end.saturating_sub(RECENT_ROWS.max(WINDOW)) / PAGE_ROWS;
+        let recent = recent_group(end);
         let mut selected = vec![false; groups];
         selected[0] = true;
         selected[recent..].fill(true);

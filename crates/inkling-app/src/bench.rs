@@ -53,7 +53,7 @@ fn random_token() -> u32 {
 }
 
 pub fn run(args: Args) -> Result<()> {
-    args.spec.check(false, args.cache.kv_sparse)?;
+    args.spec.check(false)?;
     ensure!(args.repetitions > 0, "repetitions must be positive");
     ensure!(
         args.prompt > 0 || args.generate > 0,

@@ -1,6 +1,6 @@
 //! Arguments and model loading shared by `chat` and `serve`.
 use crate::{
-    engine::{Engine, FastEngine, ReferenceEngine, Session},
+    engine::{Engine, FastEngine, LockedEngine, ReferenceEngine, Session, TicketLock},
     parser::end_ids,
     sampler::Params,
     tokenizer::Tokenizer,
@@ -329,7 +329,7 @@ pub fn session(
     args: &ModelArgs,
     mmproj: Option<&Path>,
 ) -> Result<Session<'static>> {
-    args.spec.check(args.reference, args.cache.kv_sparse)?;
+    args.spec.check(args.reference)?;
     let drafts = crate::spec::DraftSession::load(&args.spec, || spec_fingerprint(gguf))?;
     let [k, v] = args.cache.types(CacheType::F16);
     let reuse = !args.no_reuse && !args.cache.kv_sparse;
@@ -394,6 +394,88 @@ pub fn session(
         )?);
     }
     Ok(session)
+}
+
+pub(crate) fn check_slots(args: &ModelArgs, mmproj: Option<&Path>) -> Result<()> {
+    ensure!(
+        args.cache.kv_stream_dir.is_some(),
+        "-np > 1 requires --kv-stream-dir"
+    );
+    ensure!(!args.reference, "-np > 1 requires the fast engine");
+    // shortcut: vision is single-slot until the projector can be shared across slots.
+    ensure!(mmproj.is_none(), "-np > 1 does not support --mmproj yet");
+    Ok(())
+}
+
+pub fn slots(
+    gguf: &'static Gguf,
+    tokenizer: &Tokenizer,
+    args: &ModelArgs,
+    mmproj: Option<&Path>,
+    n: usize,
+) -> Result<impl Fn(usize) -> Result<Session<'static>> + Send + Sync + 'static> {
+    check_slots(args, mmproj)?;
+    args.spec.check(args.reference)?;
+    let drafts = crate::spec::DraftSession::load(&args.spec, || spec_fingerprint(gguf))?;
+    let [k, v] = args.cache.types(CacheType::F16);
+    let reuse = !args.no_reuse && !args.cache.kv_sparse;
+    let ctx = args.ctx;
+    let mut model = fast::Model::bind_with_cache(gguf, args.threads, k, v)?;
+    args.cache.configure(&mut model)?;
+    model.set_speculation_tile(args.spec.max_tile());
+    model.check_capacity(ctx.min(model.context()))?;
+    let mut kv = model.kv_bytes(ctx);
+    if reuse {
+        kv = kv.saturating_add(model.checkpoint_bytes(ctx));
+    }
+    stream_experts(&mut model, gguf, &args.experts, kv.saturating_mul(n))?;
+
+    let mut state = None;
+    if let Some(dir) = &args.state_dir {
+        ensure!(
+            args.state_gib.is_finite() && args.state_gib >= 0.,
+            "--state-gib must be nonnegative"
+        );
+        if args.cache.kv_sparse {
+            eprintln!("state: prefix reuse is disabled with sparse KV");
+        }
+        if reuse {
+            let stamp = prefix_fingerprint(gguf, fingerprint(gguf))?;
+            let budget = (args.state_gib * GIB) as u64;
+            let ttl = std::time::Duration::from_secs(args.state_ttl_hours.saturating_mul(3600));
+            state = Some((dir.clone(), stamp, budget, ttl));
+        }
+    }
+
+    let model: &'static fast::Model<'static> = Box::leak(Box::new(model));
+    let lock = Arc::new(TicketLock::default());
+    let end_ids = end_ids(tokenizer);
+    let spec = args.spec.clone();
+    Ok(move |_| {
+        let engine = FastEngine::new(model);
+        let engine = if reuse {
+            engine.with_canonical_prefill()
+        } else {
+            engine
+        };
+        let engine = LockedEngine::new(engine, lock.clone());
+        let mut session = Session::new(Box::new(engine), ctx, end_ids.clone());
+        session.spec = spec.clone();
+        session.drafts = drafts.clone();
+        session.reuse = reuse;
+        if let Some((dir, stamp, budget, ttl)) = &state {
+            session.prefix_store = Some(inkling_state::PrefixStore::open(
+                dir,
+                *stamp,
+                [k.name(), v.name()],
+                "exact-v1",
+                k.row_bytes() + v.row_bytes(),
+                *budget,
+                *ttl,
+            )?);
+        }
+        Ok(session)
+    })
 }
 
 /// Hashes model metadata as part of the model stamp.

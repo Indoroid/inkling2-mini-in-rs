@@ -857,10 +857,6 @@ impl Sequence<'_, '_> {
             self.logits_current,
             "verification requires current target logits"
         );
-        ensure!(
-            self.model.sparse.is_none(),
-            "speculation requires exact KV attention"
-        );
         for slot in &mut self.slots {
             slot.stage(self.position);
         }
@@ -960,8 +956,8 @@ impl Sequence<'_, '_> {
             prelude,
         } = &mut self.frames;
         let stream = self.stream.get_mut().unwrap();
-        let sparse_decode = decode && model.sparse.is_some();
         let verify = self.pending != 0;
+        let sparse_decode = (decode || verify) && model.sparse.is_some();
         let mut upcoming = self
             .globals
             .iter()

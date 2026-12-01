@@ -221,6 +221,15 @@ fn load_tools(path: &std::path::Path) -> Result<Vec<Value>> {
         .context("expected a JSON array of tool definitions")
 }
 
+fn boundary(open: bool, event: &Event, think: bool) -> (bool, &'static str) {
+    match (open, event) {
+        (false, Event::Reasoning(_)) if think => (true, "\x1b[2mthinking:\x1b[0m\n"),
+        (true, Event::Text(_)) => (false, "\n\nanswer:\n"),
+        (true, Event::ToolCall { .. }) => (false, "\n"),
+        _ => (open, ""),
+    }
+}
+
 /// Generates assistant output until the turn ends without tool calls.
 fn turn(
     chat: &mut Chat,
@@ -248,8 +257,14 @@ fn turn(
         let (mut text, mut reasoning, mut calls) =
             (String::new(), String::new(), Vec::<Value>::new());
         let mut stdout = std::io::stdout();
+        let mut open = false;
         // Returns true at the end of the turn.
         let mut show = |event: Event, calls: &mut Vec<Value>| -> Result<bool> {
+            let (next_open, prefix) = boundary(open, &event, chat.think);
+            open = next_open;
+            if !prefix.is_empty() {
+                write!(stdout, "{prefix}")?;
+            }
             match event {
                 Event::Reasoning(t) => {
                     if chat.think {
@@ -309,5 +324,34 @@ fn turn(
             chat.messages
                 .push(json!({"role": "tool", "tool_call_id": call["id"], "content": result}));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn thinking_boundary() {
+        let reasoning = Event::Reasoning("reasoning".into());
+        let text = Event::Text("answer".into());
+        let call = Event::ToolCall {
+            name: "tool".into(),
+            arguments: json!({}),
+        };
+
+        let (open, prefix) = boundary(false, &reasoning, true);
+        assert_eq!((open, prefix), (true, "\x1b[2mthinking:\x1b[0m\n"));
+        assert_eq!(boundary(open, &reasoning, true), (true, ""));
+        let (closed, prefix) = boundary(open, &text, true);
+        assert_eq!((closed, prefix), (false, "\n\nanswer:\n"));
+        assert_eq!(boundary(closed, &text, true), (false, ""));
+        let (closed, prefix) = boundary(open, &call, true);
+        assert_eq!((closed, prefix), (false, "\n"));
+        assert_eq!(boundary(closed, &call, true), (false, ""));
+        assert_eq!(boundary(false, &text, true), (false, ""));
+        let (open, prefix) = boundary(false, &reasoning, false);
+        assert_eq!((open, prefix), (false, ""));
+        assert_eq!(boundary(open, &text, false), (false, ""));
     }
 }

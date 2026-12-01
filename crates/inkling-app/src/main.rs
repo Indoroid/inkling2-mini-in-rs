@@ -154,7 +154,18 @@ fn default_model() -> PathBuf {
 }
 
 fn main() -> Result<()> {
-    match Cli::parse().command {
+    let mut serve = false;
+    let argv = std::env::args_os().enumerate().map(|(i, arg)| {
+        if i == 1 {
+            serve = arg == "serve";
+        }
+        if serve && arg == "-np" {
+            "--parallel".into()
+        } else {
+            arg
+        }
+    });
+    match Cli::parse_from(argv).command {
         Command::Inspect { gguf } => inspect(&gguf),
         Command::Run(args) => run(args),
         Command::Chat(args) => inkling_app::chat::run(args),
@@ -219,10 +230,8 @@ fn inspect(path: &Path) -> Result<()> {
 }
 
 fn run(args: Run) -> Result<()> {
-    args.spec.check(
-        args.reference || args.math == Arithmetic::F32,
-        args.cache.kv_sparse,
-    )?;
+    args.spec
+        .check(args.reference || args.math == Arithmetic::F32)?;
     if let Some(dir) = &args.capture {
         fs::create_dir_all(dir)?;
     }

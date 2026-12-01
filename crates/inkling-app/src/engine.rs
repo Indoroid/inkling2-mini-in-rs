@@ -5,7 +5,10 @@ use crate::spec::{self, Decode, Speculator};
 use anyhow::{Result, bail, ensure};
 use inkling_engine::{Input, fast, reference};
 use inkling_state::{CHECKPOINT_ROWS, PrefixPart, PrefixStore};
-use std::io::{Read, Write};
+use std::{
+    io::{Read, Write},
+    sync::{Arc, Condvar, Mutex},
+};
 
 /// A single-sequence engine. `feed` appends tokens to the current sequence.
 pub trait Engine {
@@ -49,6 +52,117 @@ pub trait Engine {
     /// projected images bypass the token lookup.
     fn feed_inputs(&mut self, _inputs: &[Input<'_>]) -> Result<&[f32]> {
         bail!("this engine does not take embedding input")
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct TicketLock {
+    state: Mutex<(u64, u64)>, // next, serving
+    ready: Condvar,
+}
+
+impl TicketLock {
+    fn lock(&self) -> TicketGuard<'_> {
+        let mut state = self.state.lock().unwrap();
+        let ticket = state.0;
+        state.0 = ticket.wrapping_add(1);
+        let state = self
+            .ready
+            .wait_while(state, |state| state.1 != ticket)
+            .unwrap();
+        drop(state);
+        TicketGuard { lock: self, ticket }
+    }
+}
+
+struct TicketGuard<'a> {
+    lock: &'a TicketLock,
+    ticket: u64,
+}
+
+impl Drop for TicketGuard<'_> {
+    fn drop(&mut self) {
+        self.lock.state.lock().unwrap().1 = self.ticket.wrapping_add(1);
+        self.lock.ready.notify_all();
+    }
+}
+
+/// Serializes engine calls that share the model's worker pool and expert cache.
+pub(crate) struct LockedEngine<E> {
+    inner: E,
+    lock: Arc<TicketLock>,
+}
+
+impl<E: Engine> LockedEngine<E> {
+    pub(crate) fn new(inner: E, lock: Arc<TicketLock>) -> Self {
+        Self { inner, lock }
+    }
+}
+
+impl<E: Engine> Engine for LockedEngine<E> {
+    fn reset(&mut self, capacity: usize) -> Result<()> {
+        let _guard = self.lock.lock();
+        self.inner.reset(capacity)
+    }
+
+    fn feed(&mut self, tokens: &[u32]) -> Result<&[f32]> {
+        let _guard = self.lock.lock();
+        self.inner.feed(tokens)
+    }
+
+    fn decode(&mut self, token: u32) -> Result<&[f32]> {
+        let _guard = self.lock.lock();
+        self.inner.decode(token)
+    }
+
+    fn remaining_rows(&self) -> usize {
+        let _guard = self.lock.lock();
+        self.inner.remaining_rows()
+    }
+
+    fn verify(&mut self, tokens: &[u32]) -> Result<&[f32]> {
+        let _guard = self.lock.lock();
+        self.inner.verify(tokens)
+    }
+
+    fn commit(&mut self, accepted: usize) -> Result<&[f32]> {
+        let _guard = self.lock.lock();
+        self.inner.commit(accepted)
+    }
+
+    fn truncate(&mut self, len: usize) -> bool {
+        let _guard = self.lock.lock();
+        self.inner.truncate(len)
+    }
+
+    fn rollback_point(&self, len: usize) -> usize {
+        let _guard = self.lock.lock();
+        self.inner.rollback_point(len)
+    }
+
+    fn checkpoint(&mut self) {
+        let _guard = self.lock.lock();
+        self.inner.checkpoint();
+    }
+
+    fn context(&self) -> usize {
+        let _guard = self.lock.lock();
+        self.inner.context()
+    }
+
+    fn save_prefix_part(&self, part: PrefixPart, out: &mut dyn Write) -> Result<()> {
+        let _guard = self.lock.lock();
+        self.inner.save_prefix_part(part, out)
+    }
+
+    fn load_prefix_part(&mut self, part: PrefixPart, input: &mut dyn Read) -> Result<()> {
+        let _guard = self.lock.lock();
+        self.inner.load_prefix_part(part, input)
+    }
+
+    fn feed_inputs(&mut self, inputs: &[Input<'_>]) -> Result<&[f32]> {
+        let _guard = self.lock.lock();
+        self.inner.feed_inputs(inputs)
     }
 }
 
@@ -281,6 +395,10 @@ impl<'e> Session<'e> {
     /// Forgets the fed tokens, so the next prompt is fed from scratch.
     pub fn reset(&mut self) {
         self.fed.clear();
+    }
+
+    pub fn fed(&self) -> &[u32] {
+        &self.fed
     }
 
     pub fn context_limit(&self) -> usize {
@@ -602,6 +720,26 @@ mod tests {
     use super::*;
     use crate::sampler::Params;
 
+    #[test]
+    fn ticket_lock_is_fifo() {
+        let lock = TicketLock::default();
+        let start = std::sync::Barrier::new(3);
+        let acquired = std::sync::Mutex::new(Vec::new());
+        std::thread::scope(|scope| {
+            for _ in 0..3 {
+                scope.spawn(|| {
+                    start.wait();
+                    for _ in 0..32 {
+                        let guard = lock.lock();
+                        acquired.lock().unwrap().push(guard.ticket);
+                        std::thread::yield_now();
+                    }
+                });
+            }
+        });
+        assert_eq!(acquired.into_inner().unwrap(), (0..96).collect::<Vec<_>>());
+    }
+
     /// Logits favor `(last + 1) % 4`; records every fed batch.
     struct Toy {
         fed: Vec<Vec<u32>>,
@@ -765,6 +903,21 @@ mod tests {
             }
             Ok(())
         }
+    }
+
+    #[test]
+    fn locked_engine_forwards_checkpoint_and_truncate() {
+        let mut inner = Rollback::default();
+        {
+            let mut engine = LockedEngine::new(&mut inner, Arc::new(TicketLock::default()));
+            engine.reset(8).unwrap();
+            engine.feed(&[1, 2]).unwrap();
+            engine.checkpoint();
+            engine.feed(&[3]).unwrap();
+            assert_eq!(engine.rollback_point(3), 2);
+            assert!(engine.truncate(2));
+        }
+        assert_eq!(inner.state, [1, 2]);
     }
 
     #[test]

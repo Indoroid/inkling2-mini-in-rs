@@ -134,7 +134,7 @@ enum SharedIndex {
 }
 
 /// Owned by a chat session or by the server's model worker for its full lifetime.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct DraftSession {
     shared: Option<Arc<Mutex<SharedIndex>>>,
     static_cache: Option<Arc<HashMap<CacheKey, Counts>>>,

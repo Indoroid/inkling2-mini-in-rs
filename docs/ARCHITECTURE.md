@@ -124,6 +124,11 @@ attention implementation:
   - Decode reads only the highest-bound groups, within `--kv-sparse-mib` per global visit.
   - It always includes the attention-sink page, the last 2,048 rows and the relative-bias window.
   - A reuse buffer (`--kv-reuse-mib`) keeps recently read groups.
+  - With `--spec`, each row of a verification tile runs the same selection as single-token decode at
+    that position. Each row then attends to its old groups (read up to the tile start) and to its
+    recent rows, including the tile's own staged rows. Committed rows also enter the Quest bounds.
+    Every verified row is therefore bit-identical to sparse decode, and speculation stays lossless
+    with respect to `--kv-sparse`.
   - Gate: at least 95% teacher-forced greedy agreement and unchanged needle/passkey results.
 
 | 16K context, F16 KV, 4 GiB expert cache | Decode | KV read per token |
@@ -185,5 +190,6 @@ Several images per request work on both APIs.
 | Parser | `parser.rs` | Incremental: splits model output into text, reasoning and tool calls while streaming |
 | Sampler | `sampler.rs` | llama.cpp order: penalties, top-k, top-p, min-p, temperature; model defaults from `general.sampling.*` |
 | Engine adapter | `engine.rs` | Prompt reuse, prefix-store hooks, context limits |
-| Server | `server/` | One generation at a time with a bounded queue; OpenAI and Anthropic request/response and SSE mapping |
+| Server | `server/` | One generation at a time with a bounded queue (`-np 1`); OpenAI and Anthropic request/response and SSE mapping |
+| Parallel slots | `server/mod.rs`, `cli.rs`, `engine.rs` | `-np N`: one leaked model, N sessions each built in its own thread. A FIFO ticket lock around every engine call interleaves their forward passes. A dispatcher picks the idle slot with the longest common token prefix, then the least recently used |
 | Speculative decoding | `spec.rs`, `spec/draft.rs` | Drafters and the shared lossless generation loop |

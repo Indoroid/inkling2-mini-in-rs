@@ -293,11 +293,14 @@ impl Slot {
             .chunks_exact(width)
             .try_for_each(|row| {
                 if let Some(disk) = &mut self.disk {
-                    disk.append_packed(&mut self.kv, stream.as_mut().unwrap(), row)
+                    disk.append_packed(&mut self.kv, stream.as_mut().unwrap(), row)?;
                 } else {
                     self.kv.push_packed(row);
-                    Ok(())
                 }
+                if let Some(sparse) = &mut self.sparse {
+                    sparse.append(&row[..self.kv.key_type().row_bytes()]);
+                }
+                Ok(())
             });
         let committed = if result.is_ok() { accepted } else { 0 };
         self.staged = None;
@@ -384,7 +387,9 @@ impl Slot {
         debug_assert_eq!(end, self.next_position());
         let key_bytes = self.kv.key_type().row_bytes();
         let row_bytes = self.kv.row_bytes();
+        let sparse_verify = sparse_decode && self.staged.is_some() && self.sparse.is_some();
         let chosen = if sparse_decode
+            && !sparse_verify
             && end > 256
             && let Some(sparse) = &mut self.sparse
         {
@@ -443,7 +448,7 @@ impl Slot {
         let mut states: Vec<_> = (0..q.len())
             .flat_map(|i| (0..KV_HEADS).map(move |head| Mutex::new(build(i, head))))
             .collect();
-        let apply = |p, page: &[u8]| {
+        let apply = |states: &[Mutex<Attention<'_>>], p, page: &[u8]| {
             pool.run(|worker, workers, _| {
                 for state in states.iter().skip(worker).step_by(workers) {
                     state
@@ -459,13 +464,50 @@ impl Slot {
                 &chosen,
                 end,
                 stream.as_mut().unwrap(),
-                apply,
+                |p, page| apply(&states, p, page),
             )?;
             let stats = &mut self.sparse.as_mut().unwrap().stats;
             stats.reuse_hits += hits;
             stats.missed_groups += misses;
+        } else if sparse_verify {
+            let base = self.staged.unwrap();
+            let disk = self.disk.as_ref().unwrap();
+            let charge = disk.group_charge();
+            for (i, states) in states.as_chunks::<KV_HEADS>().0.iter().enumerate() {
+                let end = start + i + 1;
+                let apply = |p, page: &[u8]| apply(states, p, page);
+                let recent_start = if end > 256 {
+                    let sparse = self.sparse.as_mut().unwrap();
+                    let chosen = sparse.select(end, &q[i], charge);
+                    if sparse.config.audit_recall {
+                        let exact = self.exact_group_scores(
+                            end,
+                            &q[i],
+                            &relative[i],
+                            &sinks[i],
+                            relative_bias,
+                            stream,
+                        )?;
+                        let top = chosen.len().min(32);
+                        self.sparse.as_mut().unwrap().recall(&exact, &chosen, top);
+                    }
+                    let recent = sparse::recent_group(end);
+                    let old = &chosen[..chosen.partition_point(|&group| group < recent)];
+                    let (hits, misses) =
+                        disk.selected(&self.kv, old, base, stream.as_mut().unwrap(), apply)?;
+                    let stats = &mut self.sparse.as_mut().unwrap().stats;
+                    stats.reuse_hits += hits;
+                    stats.missed_groups += misses;
+                    recent * inkling_kv::PAGE_ROWS
+                } else {
+                    0
+                };
+                // The recent range can include staged rows, which are only visible via spans.
+                debug_assert!(recent_start <= base);
+                self.spans(recent_start..end, stream, apply)?;
+            }
         } else {
-            self.spans(0..end, stream, apply)?;
+            self.spans(0..end, stream, |p, page| apply(&states, p, page))?;
         }
         for (output, state) in out
             .iter_mut()
@@ -493,12 +535,12 @@ impl Slot {
         self.spans(0..end, stream, |start, rows| {
             for (i, page) in rows.chunks(PAGE * stride).enumerate() {
                 let position = start + i * PAGE;
-                let high = &mut best[position / PAGE];
                 let count = page.len() / stride;
                 for (head, key) in keys.iter().enumerate() {
                     let mut products = [[0.; QUERIES_PER_HEAD]; PAGE];
                     key.dot_page(page, stride, &mut products[..count]);
                     for (i, products) in products[..count].iter().enumerate() {
+                        let high = &mut best[(position + i) / PAGE];
                         let distance = end - 1 - position - i;
                         let bias = (distance < WINDOW).then(|| &rel_bias[distance * REL..][..REL]);
                         for (j, &product) in products.iter().enumerate() {
@@ -1142,6 +1184,167 @@ mod tests {
         assert!(stats.reuse_hits > 0 && stats.missed_groups > 0 && stats.recall_total > 0);
         assert_eq!(stats.recall_hits, stats.recall_total);
         assert_eq!(stats.selected_groups, stats.full_groups);
+    }
+
+    #[test]
+    fn staged_sparse_attention_matches_serial() -> Result<()> {
+        const PAGE: usize = inkling_kv::PAGE_ROWS;
+        const N: usize = 5;
+        const ACCEPTED: usize = 2;
+        let parent = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/kv-tests");
+        let dir = ScratchDir::new(&parent)?;
+        let mut stream = Some(Stream::new(IoScheduler::standalone(&dir.path("."))?));
+        let cfg = StreamConfig {
+            directory: parent,
+            resident_rows: 0,
+        };
+        let pool = Pool::new(2, Scratch::new)?;
+        let make = |name| -> Result<_> {
+            let kv = SlotCache::new(CacheType::F16, CacheType::F16, false);
+            let disk = Extents::new(&dir.path(name), &cfg, kv.row_bytes())?;
+            let bytes_per_visit = 2 * disk.group_charge();
+            let mut slot = Slot::new(kv, Some(disk));
+            slot.enable_sparse(SparseConfig {
+                bytes_per_visit,
+                reuse_bytes: 8 * bytes_per_visit,
+                audit_recall: true,
+            });
+            Ok(slot)
+        };
+        let append = |slot: &mut Slot, pos, salt, stream: &mut Option<Stream>| {
+            let key = [(pos + salt + PAGE) as f32 / (256 * PAGE) as f32; ROW_DIM];
+            let value = std::array::from_fn(|j| ((pos + salt + 3 * j) % 113) as f32 / 57. - 1.);
+            slot.append(pos, &key, &value, stream)
+        };
+        let q: [_; N] = std::array::from_fn(|i| {
+            let magnitude = (i + 1) as f32 / 32.;
+            [if i.is_multiple_of(2) {
+                magnitude
+            } else {
+                -magnitude
+            }; HEADS * HEAD_DIM]
+        });
+        let relative = [[0.125; HEADS * REL]; N];
+        let sinks = [[-0.5; HEADS]; N];
+        let bias: Vec<_> = (0..WINDOW * REL).map(|i| (i % 31) as f32 / 29.).collect();
+        let attend = |slot: &mut Slot, pos, i: usize, stream: &mut Option<Stream>| -> Result<_> {
+            let mut output = [[0.; HEADS * HEAD_DIM]];
+            slot.attend(
+                pos,
+                &q[i..=i],
+                &relative[i..=i],
+                &sinks[i..=i],
+                &bias,
+                &mut output,
+                &pool,
+                stream,
+                true,
+            )?;
+            Ok(output[0].map(f32::to_bits))
+        };
+        for (case, start) in [
+            ("straddle 256", 254),
+            ("straddle recent boundary", 2048 + 8 * PAGE - 2),
+            ("above both boundaries", 2048 + 9 * PAGE + 5),
+        ] {
+            let mut staged = make("staged-sparse")?;
+            let mut oracle = make("oracle-sparse")?;
+            let mut serial = make("serial-sparse")?;
+            let charge = staged.disk.as_ref().unwrap().group_charge();
+            stream
+                .as_mut()
+                .unwrap()
+                .set_reuse_budget(staged.sparse.as_ref().unwrap().config.reuse_bytes);
+            for pos in 0..start {
+                append(&mut staged, pos, 0, &mut stream)?;
+                append(&mut oracle, pos, 0, &mut stream)?;
+                append(&mut serial, pos, 0, &mut stream)?;
+            }
+            staged.stage(start);
+            for i in 0..N {
+                append(&mut staged, start + i, 0, &mut stream)?;
+                staged.k.inputs.push([0.; ROW_DIM]);
+                staged.v.inputs.push([0.; ROW_DIM]);
+                staged.attention.inputs.push([0.; crate::weights::HIDDEN]);
+                staged.ffn.inputs.push([0.; crate::weights::HIDDEN]);
+            }
+            let mut output = [[0.; HEADS * HEAD_DIM]; N];
+            staged.attend(
+                start,
+                &q,
+                &relative,
+                &sinks,
+                &bias,
+                &mut output,
+                &pool,
+                &mut stream,
+                true,
+            )?;
+            for (i, row) in output.iter().enumerate() {
+                let pos = start + i;
+                append(&mut oracle, pos, 0, &mut stream)?;
+                assert_eq!(
+                    row.map(f32::to_bits),
+                    attend(&mut oracle, pos, i, &mut stream)?,
+                    "{case}, tile row {i}, end {}",
+                    pos + 1
+                );
+            }
+            let actual = staged.sparse_stats().unwrap();
+            let expected = oracle.sparse_stats().unwrap();
+            assert_eq!(actual.selected_groups, expected.selected_groups, "{case}");
+            assert_eq!(actual.full_groups, expected.full_groups, "{case}");
+            assert_eq!(actual.recall_hits, expected.recall_hits, "{case}");
+            assert_eq!(actual.recall_total, expected.recall_total, "{case}");
+            if start > 2048 {
+                assert!(expected.selected_groups < expected.full_groups, "{case}");
+                let sparse = oracle.sparse.as_mut().unwrap();
+                let first = sparse.select(start + 1, &q[0], charge);
+                let second = sparse.select(start + 2, &q[1], charge);
+                assert_ne!(first[1..3], second[1..3], "{case}, selected old groups");
+            }
+
+            staged.finish_stage(ACCEPTED, &mut stream)?;
+            for pos in start..start + ACCEPTED {
+                append(&mut serial, pos, 0, &mut stream)?;
+            }
+            let actual = staged.sparse.as_ref().unwrap().groups();
+            let expected = serial.sparse.as_ref().unwrap().groups();
+            assert_eq!(actual.len(), expected.len(), "{case}, committed groups");
+            for (actual, expected) in actual[start / PAGE..].iter().zip(&expected[start / PAGE..]) {
+                for query in &q[ACCEPTED..ACCEPTED + 2] {
+                    for head in 0..KV_HEADS {
+                        let query = sparse::query(CacheType::F16, head, query).effective_query();
+                        assert_eq!(
+                            actual.score(head, &query).map(f32::to_bits),
+                            expected.score(head, &query).map(f32::to_bits),
+                            "{case}, committed bounds for head {head}"
+                        );
+                    }
+                }
+            }
+            for (i, query) in q.iter().enumerate().skip(ACCEPTED) {
+                let pos = start + i;
+                append(&mut staged, pos, 73, &mut stream)?;
+                append(&mut serial, pos, 73, &mut stream)?;
+                assert_eq!(
+                    attend(&mut staged, pos, i, &mut stream)?,
+                    attend(&mut serial, pos, i, &mut stream)?,
+                    "{case}, decode after commit, end {}",
+                    pos + 1
+                );
+                if i == ACCEPTED {
+                    let actual = staged.sparse.as_mut().unwrap();
+                    let expected = serial.sparse.as_mut().unwrap();
+                    assert_eq!(
+                        actual.select(pos + 1, query, charge),
+                        expected.select(pos + 1, query, charge),
+                        "{case}, selection after commit"
+                    );
+                }
+            }
+        }
+        Ok(())
     }
 
     #[test]

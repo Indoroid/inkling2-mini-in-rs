@@ -65,14 +65,13 @@ impl Args {
         }
     }
 
-    pub fn check(&self, reference: bool, sparse: bool) -> Result<()> {
+    pub fn check(&self, reference: bool) -> Result<()> {
         ensure!(
             self.spec_cache_static.is_none() || self.spec == Mode::NgramCache,
             "--spec-cache-static requires --spec ngram-cache"
         );
         if self.spec != Mode::Off {
             ensure!(!reference, "--spec requires the fast engine");
-            ensure!(!sparse, "--spec requires exact KV attention");
         }
         Ok(())
     }

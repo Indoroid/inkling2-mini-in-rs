@@ -21,6 +21,7 @@ use axum::{
 use serde_json::{Value, json};
 use std::{
     cell::Cell,
+    cmp::Reverse,
     convert::Infallible,
     sync::{
         Arc,
@@ -512,6 +513,9 @@ pub struct Args {
     /// Requests that may wait behind the running one before the server answers 503.
     #[arg(long, default_value_t = 8)]
     pub queue: usize,
+    /// Interleaved inference slots sharing one model.
+    #[arg(long = "parallel", alias = "np", default_value_t = 1)]
+    pub parallel: usize,
     /// Maximum generated tokens per HTTP request and the default for OpenAI chat.
     #[arg(long, default_value_t = 4096)]
     pub max_tokens: usize,
@@ -522,6 +526,17 @@ pub struct Args {
 }
 
 pub fn run(args: Args) -> Result<()> {
+    anyhow::ensure!(
+        (1..=8).contains(&args.parallel),
+        "--parallel must be in 1..=8"
+    );
+    #[cfg(feature = "vision")]
+    let mmproj = args.mmproj;
+    #[cfg(not(feature = "vision"))]
+    let mmproj: Option<std::path::PathBuf> = None;
+    if args.parallel > 1 {
+        crate::cli::check_slots(&args.model, mmproj.as_deref())?;
+    }
     let (gguf, tokenizer) = crate::cli::open(&args.model)?;
     let tokenizer = Arc::new(tokenizer);
     let defaults = args.sampling.apply(Params::from_gguf(gguf));
@@ -532,18 +547,35 @@ pub fn run(args: Args) -> Result<()> {
         .to_owned();
     let worker_tokenizer = tokenizer.clone();
     let model_args = args.model;
-    #[cfg(feature = "vision")]
-    let mmproj = args.mmproj;
-    #[cfg(not(feature = "vision"))]
-    let mmproj: Option<std::path::PathBuf> = None;
-    let state = start(
-        move || crate::cli::session(gguf, &worker_tokenizer, &model_args, mmproj.as_deref()),
-        tokenizer,
-        model,
-        defaults,
-        args.max_tokens,
-        args.queue,
-    )?;
+    let state = if args.parallel == 1 {
+        start(
+            move || crate::cli::session(gguf, &worker_tokenizer, &model_args, mmproj.as_deref()),
+            tokenizer,
+            model,
+            defaults,
+            args.max_tokens,
+            args.queue,
+        )?
+    } else {
+        let factory = crate::cli::slots(
+            gguf,
+            &worker_tokenizer,
+            &model_args,
+            mmproj.as_deref(),
+            args.parallel,
+        )?;
+        let state = start_parallel(
+            factory,
+            args.parallel,
+            tokenizer,
+            model,
+            defaults,
+            args.max_tokens,
+            args.queue,
+        )?;
+        eprintln!("parallel: {} slots, KV on disk per slot", args.parallel);
+        state
+    };
     tokio::runtime::Runtime::new()?.block_on(async {
         let listener = tokio::net::TcpListener::bind((args.host.as_str(), args.port)).await?;
         eprintln!("Listening on http://{}", listener.local_addr()?);
@@ -599,6 +631,118 @@ pub fn start(
         prep: Arc::new(Semaphore::new(2)),
         jobs,
     }))
+}
+
+/// Starts the dispatcher and builds one session inside each slot's worker thread.
+pub fn start_parallel(
+    factory: impl Fn(usize) -> Result<Session<'static>> + Send + Sync + 'static,
+    n: usize,
+    tokenizer: Arc<Tokenizer>,
+    model: String,
+    defaults: Params,
+    max_tokens: usize,
+    queue: usize,
+) -> Result<State> {
+    anyhow::ensure!((2..=8).contains(&n), "parallel slot count must be in 2..=8");
+    anyhow::ensure!(
+        (1..=256).contains(&queue) && max_tokens > 0,
+        "invalid server queue or token limit"
+    );
+    let (jobs, mut rx) = mpsc::channel::<QueuedJob>(queue);
+    let (done, finished) = std::sync::mpsc::channel();
+    let factory = Arc::new(factory);
+    let mut workers = Vec::with_capacity(n);
+    let mut context = usize::MAX;
+    for slot in 0..n {
+        let (tx, rx) = std::sync::mpsc::channel::<QueuedJob>();
+        let (ready_tx, ready) = std::sync::mpsc::channel();
+        let factory = factory.clone();
+        let tokenizer = tokenizer.clone();
+        let done = done.clone();
+        std::thread::Builder::new().spawn(move || {
+            let mut session = match factory(slot) {
+                Ok(session) => session,
+                Err(error) => {
+                    let _ = ready_tx.send(Err(error));
+                    return;
+                }
+            };
+            let _ = ready_tx.send(Ok(session.context_limit()));
+            while let Ok((job, events)) = rx.recv() {
+                let msg = (!events.is_closed()).then(|| {
+                    run_job(&mut session, &tokenizer, job, &events).unwrap_or_else(|e| {
+                        if !events.is_closed() {
+                            eprintln!("request failed: {e:#}");
+                        }
+                        Msg::Error(INTERNAL_ERROR.into())
+                    })
+                });
+                // Make the slot available before the client can send its next turn.
+                let finished = done.send((slot, session.fed().to_vec()));
+                if let Some(msg) = msg {
+                    let _ = events.try_send(msg);
+                }
+                if finished.is_err() {
+                    break;
+                }
+            }
+        })?;
+        context = context.min(ready.recv()??);
+        workers.push(tx);
+    }
+    drop(done);
+    std::thread::Builder::new().spawn(move || {
+        let mut idle: Vec<_> = (0..n).map(|slot| (slot, Vec::new(), 0)).collect();
+        let mut last_used = 0;
+        let mut mark_idle = |(slot, fed)| {
+            last_used += 1;
+            (slot, fed, last_used)
+        };
+        loop {
+            // Leave requests in the bounded queue until a slot can take one.
+            if idle.is_empty() {
+                let Ok(slot) = finished.recv() else { break };
+                idle.push(mark_idle(slot));
+            }
+            let Some((job, events)) = rx.blocking_recv() else {
+                break;
+            };
+            if events.is_closed() {
+                continue;
+            }
+            idle.extend(finished.try_iter().map(&mut mark_idle));
+            let slot = pick(&idle, &job.prompt);
+            idle.retain(|(id, ..)| *id != slot);
+            if workers[slot].send((job, events)).is_err() {
+                break;
+            }
+        }
+    })?;
+    Ok(Arc::new(AppState {
+        tokenizer,
+        model,
+        defaults,
+        max_tokens,
+        vision: false,
+        context,
+        prep: Arc::new(Semaphore::new(2)),
+        jobs,
+    }))
+}
+
+fn pick(idle: &[(usize, impl AsRef<[u32]>, u64)], prompt: &[u32]) -> usize {
+    idle.iter()
+        .min_by_key(|(slot, fed, last_used)| {
+            let common = fed
+                .as_ref()
+                .iter()
+                .zip(prompt)
+                .take_while(|(a, b)| a == b)
+                .count();
+            (Reverse(common), *last_used, *slot)
+        })
+        .expect("dispatch requires an idle slot")
+        .0
 }
 
 fn worker(mut session: Session<'_>, tokenizer: &Tokenizer, mut rx: mpsc::Receiver<QueuedJob>) {
@@ -1009,6 +1153,18 @@ pub fn count(body: &Value, key: &str) -> Result<Option<usize>, ApiError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pick_prefers_longest_prefix_then_least_recently_used() {
+        let idle = [
+            (2, &[1, 2][..], 7),
+            (0, &[1, 3][..], 1),
+            (1, &[1, 2][..], 5),
+        ];
+        assert_eq!(pick(&idle, &[1, 2, 3]), 1);
+        assert_eq!(pick(&idle, &[1, 3, 2]), 0);
+        assert_eq!(pick(&idle, &[9]), 0);
+    }
 
     struct TestEngine {
         logits: [f32; 256],
